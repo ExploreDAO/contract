@@ -1,147 +1,125 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.19;
+pragma solidity 0.8.39;
 
-import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
-import "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
-import "@openzeppelin/contracts/utils/Counters.sol";
-import "@openzeppelin/contracts/utils/Strings.sol";
+import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+import {ERC721URIStorage} from "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
+import {ERC721Utils} from "@openzeppelin/contracts/token/ERC721/utils/ERC721Utils.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
-contract NFTCollection is ERC721, ERC721URIStorage, Ownable {
-    using Counters for Counters.Counter;
-    using Strings for uint256;
+/// @notice Businesses attest visits off-chain and issue one souvenir per wallet per venue.
+contract NFTCollection is ERC721URIStorage, Ownable2Step, ReentrancyGuard {
+    error InvalidSupply();
+    error InvalidVenue();
+    error InvalidMetadata();
+    error InvalidVisitor();
+    error UnauthorizedIssuer();
+    error AlreadyCollected();
+    error IssuancePaused();
+    error SoldOut();
+    error InvalidBatchSize();
 
-    Counters.Counter private _tokenIds;
-    
-    uint256 public maxSupply;
-    uint256 public mintPrice;
-    bool public mintingEnabled;
-    string public baseURI;
-    
-    mapping(address => uint256) public mintedPerAddress;
-    uint256 public maxMintPerAddress;
-
-    event NFTMinted(address indexed to, uint256 indexed tokenId, string tokenURI);
-    event BaseURIUpdated(string newBaseURI);
+    event VenueIssuerUpdated(string venueId, address indexed issuer);
+    event VisitIssued(string venueId, address indexed issuer, address indexed visitor, uint256 indexed tokenId);
     event MintingToggled(bool enabled);
-    event MintPriceUpdated(uint256 newPrice);
 
-    constructor(
-        string memory _name,
-        string memory _symbol,
-        uint256 _maxSupply,
-        uint256 _mintPrice,
-        uint256 _maxMintPerAddress
-    ) ERC721(_name, _symbol) {
-        maxSupply = _maxSupply;
-        mintPrice = _mintPrice;
-        maxMintPerAddress = _maxMintPerAddress;
-        mintingEnabled = true;
+    uint256 public immutable maxSupply;
+    bool public mintingEnabled = true;
+    uint256 private totalMinted;
+    mapping(string venueId => address) public venueIssuer;
+    mapping(string venueId => mapping(address visitor => bool)) public hasCollected;
+    mapping(uint256 tokenId => string) public venueOf;
+    mapping(address visitor => uint256) public mintedPerAddress;
+
+    constructor(string memory name_, string memory symbol_, uint256 supply) ERC721(name_, symbol_) Ownable(msg.sender) {
+        if (supply == 0) revert InvalidSupply();
+        maxSupply = supply;
     }
 
-    function mint(string memory _tokenURI) public payable returns (uint256) {
-        require(mintingEnabled, "Minting is currently disabled");
-        require(msg.value >= mintPrice, "Insufficient payment");
-        require(_tokenIds.current() < maxSupply, "Max supply reached");
-        require(mintedPerAddress[msg.sender] < maxMintPerAddress, "Max mint per address reached");
-
-        _tokenIds.increment();
-        uint256 newTokenId = _tokenIds.current();
-
-        _safeMint(msg.sender, newTokenId);
-        _setTokenURI(newTokenId, _tokenURI);
-        
-        mintedPerAddress[msg.sender]++;
-        
-        emit NFTMinted(msg.sender, newTokenId, _tokenURI);
-        
-        return newTokenId;
-    }
-
-    function mintBatch(
-        string[] memory _tokenURIs
-    ) public payable returns (uint256[] memory) {
-        require(mintingEnabled, "Minting is currently disabled");
-        require(msg.value >= mintPrice * _tokenURIs.length, "Insufficient payment");
-        require(_tokenIds.current() + _tokenURIs.length <= maxSupply, "Max supply would be exceeded");
-        require(mintedPerAddress[msg.sender] + _tokenURIs.length <= maxMintPerAddress, "Max mint per address would be exceeded");
-
-        uint256[] memory newTokenIds = new uint256[](_tokenURIs.length);
-
-        for (uint256 i = 0; i < _tokenURIs.length; i++) {
-            _tokenIds.increment();
-            uint256 newTokenId = _tokenIds.current();
-
-            _safeMint(msg.sender, newTokenId);
-            _setTokenURI(newTokenId, _tokenURIs[i]);
-            
-            newTokenIds[i] = newTokenId;
-            emit NFTMinted(msg.sender, newTokenId, _tokenURIs[i]);
+    /// @dev Set issuer to address(0) to revoke a business without resetting its claim history.
+    function setVenueIssuer(string calldata venueId, address issuer) external onlyOwner {
+        bytes calldata id = bytes(venueId);
+        if (id.length == 0 || id.length > 32) revert InvalidVenue();
+        bool afterDash = true;
+        for (uint256 i; i < id.length; ++i) {
+            bytes1 c = id[i];
+            if (c == "-") {
+                if (afterDash) revert InvalidVenue();
+                afterDash = true;
+            } else {
+                if (!(c >= "a" && c <= "z" || c >= "0" && c <= "9")) revert InvalidVenue();
+                afterDash = false;
+            }
         }
-        
-        mintedPerAddress[msg.sender] += _tokenURIs.length;
-        
-        return newTokenIds;
+        if (afterDash) revert InvalidVenue();
+        venueIssuer[venueId] = issuer;
+        emit VenueIssuerUpdated(venueId, issuer);
     }
 
-    function tokenURI(uint256 tokenId) public view virtual override(ERC721, ERC721URIStorage) returns (string memory) {
-        require(_exists(tokenId), "ERC721Metadata: URI query for nonexistent token");
-        
-        string memory _tokenURI = super.tokenURI(tokenId);
-        
-        if (bytes(baseURI).length > 0) {
-            return string(abi.encodePacked(baseURI, _tokenURI));
+    function issue(string calldata venueId, address visitor, string calldata metadataURI)
+        external
+        nonReentrant
+        returns (uint256)
+    {
+        _checkIssue(venueId, metadataURI);
+        return _issue(venueId, visitor, metadataURI);
+    }
+
+    /// @notice Issue one shared design to a group. Any failed visit reverts the whole group.
+    function issueBatch(string calldata venueId, address[] calldata visitors, string calldata metadataURI)
+        external
+        nonReentrant
+    {
+        if (visitors.length == 0 || visitors.length > 20) revert InvalidBatchSize();
+        _checkIssue(venueId, metadataURI);
+        for (uint256 i; i < visitors.length; ++i) {
+            _issue(venueId, visitors[i], metadataURI);
         }
-        
-        return _tokenURI;
     }
 
-    function setBaseURI(string memory _newBaseURI) public onlyOwner {
-        baseURI = _newBaseURI;
-        emit BaseURIUpdated(_newBaseURI);
+    function _checkIssue(string calldata venueId, string calldata metadataURI) private view {
+        if (!mintingEnabled) revert IssuancePaused();
+        if (venueIssuer[venueId] != msg.sender) revert UnauthorizedIssuer();
+        bytes calldata uri = bytes(metadataURI);
+        if (uri.length < 8 || uri.length > 256) revert InvalidMetadata();
+        if (bytes7(uri[:7]) != "ipfs://" && (uri.length < 9 || bytes8(uri[:8]) != "https://")) {
+            revert InvalidMetadata();
+        }
+        for (uint256 i; i < uri.length; ++i) {
+            if (uri[i] <= 0x20 || uri[i] >= 0x7f) revert InvalidMetadata();
+        }
     }
 
-    function toggleMinting() public onlyOwner {
+    function _issue(string calldata venueId, address visitor, string calldata metadataURI)
+        private
+        returns (uint256 tokenId)
+    {
+        if (visitor == address(0)) revert InvalidVisitor();
+        if (hasCollected[venueId][visitor]) revert AlreadyCollected();
+        if (totalMinted == maxSupply) revert SoldOut();
+
+        tokenId = ++totalMinted;
+        hasCollected[venueId][visitor] = true;
+        ++mintedPerAddress[visitor];
+        venueOf[tokenId] = venueId;
+        // Complete the metadata and claim record before invoking a contract wallet.
+        _mint(visitor, tokenId);
+        _setTokenURI(tokenId, metadataURI);
+        emit VisitIssued(venueId, msg.sender, visitor, tokenId);
+        ERC721Utils.checkOnERC721Received(msg.sender, address(0), visitor, tokenId, "");
+    }
+
+    function toggleMinting() external onlyOwner {
         mintingEnabled = !mintingEnabled;
         emit MintingToggled(mintingEnabled);
     }
 
-    function setMintPrice(uint256 _newPrice) public onlyOwner {
-        mintPrice = _newPrice;
-        emit MintPriceUpdated(_newPrice);
+    function getTotalMinted() external view returns (uint256) {
+        return totalMinted;
     }
 
-    function setMaxMintPerAddress(uint256 _newMax) public onlyOwner {
-        maxMintPerAddress = _newMax;
-    }
-
-    function withdraw() public onlyOwner {
-        uint256 balance = address(this).balance;
-        payable(owner()).transfer(balance);
-    }
-
-    function getTotalMinted() public view returns (uint256) {
-        return _tokenIds.current();
-    }
-
-    function getRemainingSupply() public view returns (uint256) {
-        return maxSupply - _tokenIds.current();
-    }
-
-    function _burn(uint256 tokenId) internal override(ERC721, ERC721URIStorage) {
-        super._burn(tokenId);
-    }
-
-    function _beforeTokenTransfer(
-        address from,
-        address to,
-        uint256 firstTokenId,
-        uint256 batchSize
-    ) internal override(ERC721, ERC721Storage) {
-        super._beforeTokenTransfer(from, to, firstTokenId, batchSize);
-    }
-
-    function supportsInterface(bytes4 interfaceId) public view override(ERC721, ERC721Storage) returns (bool) {
-        return super.supportsInterface(interfaceId);
+    function getRemainingSupply() external view returns (uint256) {
+        return maxSupply - totalMinted;
     }
 }
