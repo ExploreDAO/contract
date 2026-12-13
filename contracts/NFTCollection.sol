@@ -2,14 +2,14 @@
 pragma solidity 0.8.39;
 
 import {ERC721} from "@openzeppelin/contracts/token/ERC721/ERC721.sol";
-import {ERC721URIStorage} from "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
 import {ERC721Utils} from "@openzeppelin/contracts/token/ERC721/utils/ERC721Utils.sol";
 import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {ReentrancyGuardTransient} from "@openzeppelin/contracts/utils/ReentrancyGuardTransient.sol";
 
-/// @notice Businesses attest visits off-chain and issue one souvenir per wallet per venue.
-contract NFTCollection is ERC721URIStorage, Ownable2Step, ReentrancyGuard {
+/// @notice A venue verifies participation off-chain. A visitor opts in to that venue's exact design.
+/// @dev Requires a Cancun-compatible chain. Public station IDs grant no authority to mint.
+contract NFTCollection is ERC721, Ownable2Step, ReentrancyGuardTransient {
     error InvalidSupply();
     error InvalidVenue();
     error InvalidMetadata();
@@ -19,17 +19,36 @@ contract NFTCollection is ERC721URIStorage, Ownable2Step, ReentrancyGuard {
     error IssuancePaused();
     error SoldOut();
     error InvalidBatchSize();
+    error InvalidDeadline();
+    error MissingConsent();
+    error OwnerRequired();
 
-    event VenueIssuerUpdated(string venueId, address indexed issuer);
+    event VenueIssuerUpdated(string venueId, address indexed issuer, uint256 revision);
+    event VenueLimitUpdated(string venueId, uint256 limit);
+    event VisitConsent(
+        string venueId, address indexed visitor, address indexed issuer, bytes32 uriHash, uint256 deadline
+    );
+    event ConsentCancelled(string venueId, address indexed visitor);
     event VisitIssued(string venueId, address indexed issuer, address indexed visitor, uint256 indexed tokenId);
-    event MintingToggled(bool enabled);
+    event MintingEnabled(bool enabled);
+
+    struct Consent {
+        bytes32 uriHash;
+        uint256 revision;
+        uint256 deadline;
+    }
 
     uint256 public immutable maxSupply;
     bool public mintingEnabled = true;
     uint256 private totalMinted;
     mapping(string venueId => address) public venueIssuer;
+    mapping(string venueId => uint256) public issuerRevision;
+    mapping(string venueId => uint256) public venueLimit;
+    mapping(string venueId => uint256) public venueMinted;
+    mapping(string venueId => mapping(address visitor => Consent)) public consents;
     mapping(string venueId => mapping(address visitor => bool)) public hasCollected;
     mapping(uint256 tokenId => string) public venueOf;
+    mapping(uint256 tokenId => string) private metadata;
     mapping(address visitor => uint256) public mintedPerAddress;
 
     constructor(string memory name_, string memory symbol_, uint256 supply) ERC721(name_, symbol_) Ownable(msg.sender) {
@@ -37,8 +56,8 @@ contract NFTCollection is ERC721URIStorage, Ownable2Step, ReentrancyGuard {
         maxSupply = supply;
     }
 
-    /// @dev Set issuer to address(0) to revoke a business without resetting its claim history.
-    function setVenueIssuer(string calldata venueId, address issuer) external onlyOwner {
+    /// @notice Set zero to revoke. Every change invalidates outstanding consent, including a rotation back.
+    function setVenueIssuer(string calldata venueId, address issuer) external onlyOwner nonReentrant {
         bytes calldata id = bytes(venueId);
         if (id.length == 0 || id.length > 32) revert InvalidVenue();
         bool afterDash = true;
@@ -48,13 +67,45 @@ contract NFTCollection is ERC721URIStorage, Ownable2Step, ReentrancyGuard {
                 if (afterDash) revert InvalidVenue();
                 afterDash = true;
             } else {
-                if (!(c >= "a" && c <= "z" || c >= "0" && c <= "9")) revert InvalidVenue();
+                if (!_alphanumeric(c)) revert InvalidVenue();
                 afterDash = false;
             }
         }
         if (afterDash) revert InvalidVenue();
+        if (issuerRevision[venueId] == 0) venueLimit[venueId] = maxSupply;
         venueIssuer[venueId] = issuer;
-        emit VenueIssuerUpdated(venueId, issuer);
+        emit VenueIssuerUpdated(venueId, issuer, ++issuerRevision[venueId]);
+    }
+
+    /// @notice Limit a business's lifetime issuance. The global cap also applies.
+    function setVenueLimit(string calldata venueId, uint256 limit) external onlyOwner nonReentrant {
+        if (issuerRevision[venueId] == 0) revert InvalidVenue();
+        if (limit < venueMinted[venueId] || limit > maxSupply) revert InvalidSupply();
+        venueLimit[venueId] = limit;
+        emit VenueLimitUpdated(venueId, limit);
+    }
+
+    /// @notice Consent is public, specific to the current issuer and exact URI, and valid for up to one day.
+    function consentToVisit(string calldata venueId, address issuer, string calldata metadataURI, uint256 deadline)
+        external
+        nonReentrant
+    {
+        _checkIssuer(venueId, issuer);
+        _checkAvailability(venueId, msg.sender);
+        // Deadlines use chain time. A visitor should allow for inclusion delay.
+        // forge-lint: disable-next-line(block-timestamp)
+        if (deadline <= block.timestamp || deadline > block.timestamp + 1 days) revert InvalidDeadline();
+        _validateMetadata(bytes(metadataURI));
+        bytes32 uriHash = keccak256(bytes(metadataURI));
+        consents[venueId][msg.sender] = Consent(uriHash, issuerRevision[venueId], deadline);
+        emit VisitConsent(venueId, msg.sender, issuer, uriHash, deadline);
+    }
+
+    /// @notice A visitor can cancel even while issuance is paused or the venue has been revoked.
+    function cancelConsent(string calldata venueId) external {
+        if (consents[venueId][msg.sender].deadline == 0) revert MissingConsent();
+        delete consents[venueId][msg.sender];
+        emit ConsentCancelled(venueId, msg.sender);
     }
 
     function issue(string calldata venueId, address visitor, string calldata metadataURI)
@@ -62,57 +113,73 @@ contract NFTCollection is ERC721URIStorage, Ownable2Step, ReentrancyGuard {
         nonReentrant
         returns (uint256)
     {
-        _checkIssue(venueId, metadataURI);
+        _checkIssuer(venueId, msg.sender);
         return _issue(venueId, visitor, metadataURI);
     }
 
-    /// @notice Issue one shared design to a group. Any failed visit reverts the whole group.
+    /// @notice Each visitor must independently opt in to this design. Any failure reverts the entire batch.
     function issueBatch(string calldata venueId, address[] calldata visitors, string calldata metadataURI)
         external
         nonReentrant
     {
         if (visitors.length == 0 || visitors.length > 20) revert InvalidBatchSize();
-        _checkIssue(venueId, metadataURI);
+        _checkIssuer(venueId, msg.sender);
         for (uint256 i; i < visitors.length; ++i) {
             _issue(venueId, visitors[i], metadataURI);
         }
     }
 
-    function _checkIssue(string calldata venueId, string calldata metadataURI) private view {
+    function _checkIssuer(string calldata venueId, address issuer) private view {
         if (!mintingEnabled) revert IssuancePaused();
-        if (venueIssuer[venueId] != msg.sender) revert UnauthorizedIssuer();
-        bytes calldata uri = bytes(metadataURI);
-        if (uri.length < 8 || uri.length > 256) revert InvalidMetadata();
-        if (bytes7(uri[:7]) != "ipfs://" && (uri.length < 9 || bytes8(uri[:8]) != "https://")) {
-            revert InvalidMetadata();
-        }
-        for (uint256 i; i < uri.length; ++i) {
-            if (uri[i] <= 0x20 || uri[i] >= 0x7f) revert InvalidMetadata();
-        }
+        if (issuer == address(0) || venueIssuer[venueId] != issuer) revert UnauthorizedIssuer();
+    }
+
+    function _checkAvailability(string calldata venueId, address visitor) private view {
+        if (visitor == address(0)) revert InvalidVisitor();
+        if (hasCollected[venueId][visitor]) revert AlreadyCollected();
+        if (totalMinted == maxSupply || venueMinted[venueId] == venueLimit[venueId]) revert SoldOut();
     }
 
     function _issue(string calldata venueId, address visitor, string calldata metadataURI)
         private
         returns (uint256 tokenId)
     {
-        if (visitor == address(0)) revert InvalidVisitor();
-        if (hasCollected[venueId][visitor]) revert AlreadyCollected();
-        if (totalMinted == maxSupply) revert SoldOut();
+        _checkAvailability(venueId, visitor);
+        Consent storage consent = consents[venueId][visitor];
+        // The deadline is exclusive, measured against chain time.
+        // forge-lint: disable-next-line(block-timestamp)
+        if (consent.deadline <= block.timestamp) revert MissingConsent();
+        if (consent.revision != issuerRevision[venueId] || consent.uriHash != keccak256(bytes(metadataURI))) {
+            revert MissingConsent();
+        }
 
+        delete consents[venueId][visitor];
         tokenId = ++totalMinted;
         hasCollected[venueId][visitor] = true;
         ++mintedPerAddress[visitor];
+        ++venueMinted[venueId];
         venueOf[tokenId] = venueId;
-        // Complete the metadata and claim record before invoking a contract wallet.
+        metadata[tokenId] = metadataURI;
+        // Finish the consent, mint and metadata state before notifying a contract wallet.
         _mint(visitor, tokenId);
-        _setTokenURI(tokenId, metadataURI);
         emit VisitIssued(venueId, msg.sender, visitor, tokenId);
         ERC721Utils.checkOnERC721Received(msg.sender, address(0), visitor, tokenId, "");
     }
 
-    function toggleMinting() external onlyOwner {
-        mintingEnabled = !mintingEnabled;
-        emit MintingToggled(mintingEnabled);
+    /// @dev Each URI is set exactly once. No metadata update interface or owner override.
+    function tokenURI(uint256 tokenId) public view override returns (string memory) {
+        _requireOwned(tokenId);
+        return metadata[tokenId];
+    }
+
+    function setMintingEnabled(bool enabled) external onlyOwner nonReentrant {
+        mintingEnabled = enabled;
+        emit MintingEnabled(enabled);
+    }
+
+    /// @notice Keep an administrator available for pause and issuer revocation. Use two-step transfers.
+    function renounceOwnership() public pure override {
+        revert OwnerRequired();
     }
 
     function getTotalMinted() external view returns (uint256) {
@@ -121,5 +188,35 @@ contract NFTCollection is ERC721URIStorage, Ownable2Step, ReentrancyGuard {
 
     function getRemainingSupply() external view returns (uint256) {
         return maxSupply - totalMinted;
+    }
+
+    function _alphanumeric(bytes1 c) private pure returns (bool) {
+        return c >= "a" && c <= "z" || c >= "0" && c <= "9";
+    }
+
+    // Deliberately small URI subset. Validate metadata content and destination separately off-chain.
+    function _validateMetadata(bytes calldata uri) private pure {
+        if (uri.length < 8 || uri.length > 256) revert InvalidMetadata();
+        uint256 start;
+        if (bytes7(uri[:7]) == "ipfs://") start = 7;
+        else if (uri.length > 8 && bytes8(uri[:8]) == "https://") start = 8;
+        else revert InvalidMetadata();
+
+        bool path;
+        for (uint256 i = start; i < uri.length; ++i) {
+            bytes1 c = uri[i];
+            if (_alphanumeric(c) || c >= "A" && c <= "Z") continue;
+            if (i == start || i + 1 == uri.length && !path) revert InvalidMetadata();
+            if (c == "/") {
+                if (uri[i - 1] == "-" || uri[i - 1] == "." || uri[i - 1] == "/") revert InvalidMetadata();
+                path = true;
+            } else if (c == ".") {
+                if (uri[i - 1] == "." || uri[i - 1] == "/" || uri[i - 1] == "-") revert InvalidMetadata();
+            } else if (c == "-") {
+                if (uri[i - 1] == ".") revert InvalidMetadata();
+            } else if (!(path && c == "_")) {
+                revert InvalidMetadata();
+            }
+        }
     }
 }
