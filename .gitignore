@@ -16,3 +16,4 @@ keystore/
 *serviceAccount*.json
 firebase-adminsdk*.json
 .DS_Store
+*.pub
